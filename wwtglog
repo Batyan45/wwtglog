@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+import os
+import re
+import sys
+import json
+import time
+import socket
+import signal
+import argparse
+import threading
+import subprocess
+import pty
+import select
+from pathlib import Path
+from datetime import datetime
+from urllib.request import Request, urlopen
+from urllib.error import URLError, HTTPError
+
+# Config path
+CONFIG_PATH = Path.home() / ".wwtglog"
+
+# Telegram limits
+MAX_MESSAGE_LENGTH = 4000  # Leave some buffer from 4096
+
+# Buffer settings
+MAX_BUFFER_SIZE = 50000  # 50KB max pending buffer
+MAX_RETRIES = 3
+RETRY_DELAYS = [1, 3, 10]  # seconds between retries
+
+class Colors:
+    HEADER = '\033[95m'
+    BLUE = '\033[94m'
+    GREEN = '\033[92m'
+    WARNING = '\033[93m'
+    FAIL = '\033[91m'
+    ENDC = '\033[0m'
+    BOLD = '\033[1m'
+
+class Status:
+    RUNNING = "🔄 Running"
+    FINISHED = "✅ Finished"
+    ERROR = "❌ Error"
+
+class TelegramLogger:
+    def __init__(self, token: str, chat_id: str, interval: int = 30):
+        self.token = token
+        self.chat_id = chat_id
+        self.interval = interval
+        self.base_url = f"https://api.telegram.org/bot{token}"
+        
+        # Message tracking
+        self.pending_output = ""
+        self.output_lock = threading.Lock()
+        
+        # Process info
+        self.command = ""
+        self.start_time = None
+        self.process = None
+        self.exit_code = None
+        self.status = Status.RUNNING
+        self.bot_error_msg = None
+        
+    def _send_request(self, method: str, data: dict, retries: int = MAX_RETRIES) -> dict | None:
+        """Send request to Telegram API with retry logic."""
+        url = f"{self.base_url}/{method}"
+        
+        for attempt in range(retries):
+            try:
+                request = Request(
+                    url,
+                    data=json.dumps(data).encode('utf-8'),
+                    headers={'Content-Type': 'application/json'}
+                )
+                with urlopen(request, timeout=30) as response:
+                    return json.loads(response.read().decode('utf-8'))
+            except HTTPError as e:
+                if e.code == 429:  # Too Many Requests
+                    retry_after = RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)]
+                    try:
+                        body = json.loads(e.read().decode('utf-8'))
+                        retry_after = body.get('parameters', {}).get('retry_after', retry_after)
+                    except:
+                        pass
+                    if attempt < retries - 1:
+                        time.sleep(retry_after)
+                        continue
+                self.bot_error_msg = f"HTTP {e.code}: {str(e)}"
+                return None
+            except URLError as e:
+                if attempt < retries - 1:
+                    time.sleep(RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)])
+                    continue
+                self.bot_error_msg = str(e)
+                return None
+            except Exception as e:
+                if attempt < retries - 1:
+                    time.sleep(RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)])
+                    continue
+                self.bot_error_msg = str(e)
+                return None
+        
+        return None
+    
+    def _send_message(self, text: str) -> bool:
+        """Send a new message to Telegram."""
+        result = self._send_request("sendMessage", {
+            "chat_id": self.chat_id,
+            "text": text,
+            "parse_mode": "Markdown"
+        })
+        return result is not None and result.get("ok", False)
+    
+    def _format_status_message(self) -> str:
+        """Format the status message with metadata."""
+        elapsed = ""
+        if self.start_time:
+            delta = datetime.now() - self.start_time
+            elapsed = f"{int(delta.total_seconds())}s"
+        
+        hostname = socket.gethostname()
+        
+        lines = [
+            f"**{self.status}**",
+            f"",
+            f"📌 `{self.command}`",
+            f"🖥 `{hostname}`",
+            f"🕐 Started: `{self.start_time.strftime('%Y-%m-%d %H:%M:%S') if self.start_time else 'N/A'}`",
+        ]
+        
+        if self.process:
+            lines.append(f"🔢 PID: `{self.process.pid}`")
+        
+        if self.status in (Status.FINISHED, Status.ERROR):
+            lines.append(f"⏱ Duration: `{elapsed}`")
+            lines.append(f"📊 Exit code: `{self.exit_code}`")
+        
+        if self.bot_error_msg:
+            lines.append(f"⚠️ Bot error: `{self.bot_error_msg[:100]}`")
+        
+        return "\n".join(lines)
+    
+    def send_status(self) -> bool:
+        """Send status message (always creates new message)."""
+        text = self._format_status_message()
+        return self._send_message(text)
+    
+    def _clean_text(self, text: str) -> str:
+        """Clean text: handle carriage returns properly.
+        
+        Progress bars use \r to overwrite, so we need to:
+        1. Keep text before the first \r
+        2. Keep only the last update after \r sequences
+        """
+        lines = []
+        for line in text.split('\n'):
+            if '\r' in line:
+                parts = line.split('\r')
+                # Filter out empty parts
+                non_empty = [p for p in parts if p.strip()]
+                if len(non_empty) == 0:
+                    continue
+                elif len(non_empty) == 1:
+                    line = non_empty[0]
+                else:
+                    # First non-empty part is text before progress bar started
+                    # Last non-empty part is the latest progress update
+                    # If the first part looks like progress, just keep the last
+                    first = non_empty[0]
+                    last = non_empty[-1]
+                    # Check if first part is also a progress bar (contains %)
+                    if '%' in first or 'it/s' in first:
+                        line = last
+                    else:
+                        # Keep both: original text + last progress
+                        line = first + '\n' + last
+            if line.strip():
+                lines.append(line)
+        return '\n'.join(lines)
+    
+    def flush_output(self) -> bool:
+        """Send pending output to Telegram as new messages."""
+        with self.output_lock:
+            if not self.pending_output:
+                return True
+            
+            output = self.pending_output
+            self.pending_output = ""
+        
+        # Clean the output
+        output = self._clean_text(output)
+        
+        if not output.strip():
+            return True
+        
+        success = True
+        
+        # Split into chunks and send as separate messages
+        while output:
+            # Leave room for markdown code block formatting
+            max_size = MAX_MESSAGE_LENGTH - 20
+            chunk = output[:max_size]
+            output = output[len(chunk):]
+            
+            # Format as code block
+            if not self._send_message(f"```\n{chunk}\n```"):
+                success = False
+        
+        return success
+
+    def add_output(self, text: str):
+        """Add output to pending buffer with size limit."""
+        with self.output_lock:
+            self.pending_output += text
+            
+            # Limit buffer size
+            if len(self.pending_output) > MAX_BUFFER_SIZE:
+                truncate_msg = "\n[... truncated ...]\n"
+                keep_size = MAX_BUFFER_SIZE - len(truncate_msg)
+                self.pending_output = truncate_msg + self.pending_output[-keep_size:]
+    
+    def send_final(self):
+        """Send final completion message."""
+        elapsed = ""
+        if self.start_time:
+            delta = datetime.now() - self.start_time
+            elapsed = f"{int(delta.total_seconds())}s"
+        
+        emoji = "✅" if self.exit_code == 0 else "❌"
+        text = f"{emoji} **Process completed**\n\n📌 `{self.command}`\n📊 Exit code: `{self.exit_code}`\n⏱ Duration: `{elapsed}`"
+        
+        self._send_message(text)
+
+
+def load_config() -> dict:
+    """Load configuration from ~/.wwtglog"""
+    if not CONFIG_PATH.exists():
+        default_config = {
+            "token": "YOUR_BOT_TOKEN",
+            "chat_id": "YOUR_CHAT_ID",
+            "interval": 30
+        }
+        save_config(default_config)
+        return default_config
+    
+    try:
+        with open(CONFIG_PATH, 'r') as f:
+            return json.load(f)
+    except json.JSONDecodeError:
+        print(f"{Colors.FAIL}Error: ~/.wwtglog file is corrupted (invalid JSON).{Colors.ENDC}")
+        sys.exit(1)
+
+
+def save_config(config: dict):
+    """Save configuration to ~/.wwtglog"""
+    with open(CONFIG_PATH, 'w') as f:
+        json.dump(config, f, indent=4)
+
+
+def read_output_pty(master_fd, logger: TelegramLogger):
+    """Read output from PTY master in a thread."""
+    try:
+        while True:
+            # Use select to check if there's data to read
+            ready, _, _ = select.select([master_fd], [], [], 0.1)
+            if ready:
+                try:
+                    data = os.read(master_fd, 4096)
+                    if not data:
+                        break
+                    text = data.decode('utf-8', errors='replace')
+                    # Print to local terminal (preserves \r behavior)
+                    sys.stdout.write(text)
+                    sys.stdout.flush()
+                    # Add to Telegram buffer
+                    logger.add_output(text)
+                except OSError:
+                    break
+    except Exception:
+        pass
+    finally:
+        try:
+            os.close(master_fd)
+        except:
+            pass
+
+
+def periodic_flush(logger: TelegramLogger, stop_event: threading.Event):
+    """Periodically flush output to Telegram."""
+    while not stop_event.is_set():
+        stop_event.wait(logger.interval)
+        if not stop_event.is_set():
+            logger.flush_output()
+
+
+def run_command(command: list, logger: TelegramLogger) -> int:
+    """Run command and capture output using PTY for proper terminal emulation."""
+    logger.command = ' '.join(command)
+    logger.start_time = datetime.now()
+    
+    # Send initial status
+    if not logger.send_status():
+        print(f"{Colors.WARNING}Warning: Could not send initial status to Telegram.{Colors.ENDC}")
+    
+    print(f"{Colors.HEADER}>>> Running: {logger.command}{Colors.ENDC}")
+    print(f"{Colors.BLUE}Logging to Telegram every {logger.interval}s{Colors.ENDC}\n")
+    
+    try:
+        # Create PTY pair
+        master_fd, slave_fd = pty.openpty()
+        
+        logger.process = subprocess.Popen(
+            command,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True
+        )
+        
+        # Close slave in parent
+        os.close(slave_fd)
+        
+        # Start output reader thread
+        reader_thread = threading.Thread(
+            target=read_output_pty,
+            args=(master_fd, logger)
+        )
+        reader_thread.daemon = True
+        reader_thread.start()
+        
+        # Start periodic flush thread
+        stop_event = threading.Event()
+        flush_thread = threading.Thread(
+            target=periodic_flush,
+            args=(logger, stop_event)
+        )
+        flush_thread.daemon = True
+        flush_thread.start()
+        
+        # Wait for process
+        logger.exit_code = logger.process.wait()
+        
+        # Stop flush thread and do final flush
+        stop_event.set()
+        reader_thread.join(timeout=2)
+        
+        # Final flush
+        logger.flush_output()
+        
+        # Update status
+        if logger.exit_code == 0:
+            logger.status = Status.FINISHED
+        else:
+            logger.status = Status.ERROR
+        
+        logger.send_status()
+        logger.send_final()
+        
+        if logger.exit_code == 0:
+            print(f"\n{Colors.GREEN}✔ Command completed successfully.{Colors.ENDC}")
+        else:
+            print(f"\n{Colors.FAIL}✖ Command failed with exit code {logger.exit_code}.{Colors.ENDC}")
+        
+        return logger.exit_code
+        
+    except FileNotFoundError:
+        logger.status = Status.ERROR
+        logger.exit_code = 127
+        logger.send_status()
+        print(f"{Colors.FAIL}Error: Command not found: {command[0]}{Colors.ENDC}")
+        return 127
+    except KeyboardInterrupt:
+        logger.status = Status.ERROR
+        logger.exit_code = 130
+        if logger.process:
+            logger.process.terminate()
+        logger.flush_output()
+        logger.send_status()
+        print(f"\n{Colors.WARNING}Interrupted by user.{Colors.ENDC}")
+        return 130
+
+
+def main():
+    # Check for help early
+    if "-h" in sys.argv or "--help" in sys.argv:
+        print(f"""{Colors.BOLD}wwtglog - Telegram Command Logger{Colors.ENDC}
+
+Usage: wwtglog [OPTIONS] -- command [args...]
+
+Options:
+  -t, --token TOKEN      Telegram bot token
+  -c, --chat-id ID       Chat/User ID for messages
+  -i, --interval SEC     Send interval in seconds (default: 30)
+  -h, --help             Show this help message
+
+Examples:
+  wwtglog -- echo "Hello World"
+  wwtglog -i 10 -- long_running_script.sh
+  wwtglog -t BOT_TOKEN -c CHAT_ID -- make build
+
+Configuration:
+  Create ~/.wwtglog with JSON: {{"token": "...", "chat_id": "...", "interval": 30}}
+""")
+        sys.exit(0)
+    
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("-t", "--token")
+    parser.add_argument("-c", "--chat-id")
+    parser.add_argument("-i", "--interval", type=int)
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    
+    args = parser.parse_args()
+    
+    # Get command (skip leading --)
+    command = args.command
+    if command and command[0] == "--":
+        command = command[1:]
+    
+    if not command:
+        print(f"{Colors.WARNING}Usage: wwtglog [OPTIONS] -- command [args...]{Colors.ENDC}")
+        print(f"Use -h or --help for more information.")
+        sys.exit(1)
+    
+    # Load config only when we have a command
+    config = load_config()
+    
+    # Override with CLI args
+    token = args.token or config.get("token")
+    chat_id = args.chat_id or config.get("chat_id")
+    interval = args.interval or config.get("interval", 30)
+    
+    # Validate
+    if not token or token == "YOUR_BOT_TOKEN":
+        print(f"{Colors.FAIL}Error: Telegram bot token not configured.{Colors.ENDC}")
+        print(f"Set it in ~/.wwtglog or use -t option.")
+        sys.exit(1)
+    
+    if not chat_id or chat_id == "YOUR_CHAT_ID":
+        print(f"{Colors.FAIL}Error: Telegram chat ID not configured.{Colors.ENDC}")
+        print(f"Set it in ~/.wwtglog or use -c option.")
+        sys.exit(1)
+    
+    # Create logger and run
+    logger = TelegramLogger(token, str(chat_id), interval)
+    
+    # Handle signals
+    def signal_handler(signum, frame):
+        if logger.process:
+            logger.process.terminate()
+        raise KeyboardInterrupt()
+    
+    signal.signal(signal.SIGTERM, signal_handler)
+    
+    exit_code = run_command(command, logger)
+    sys.exit(exit_code)
+
+
+if __name__ == "__main__":
+    main()
