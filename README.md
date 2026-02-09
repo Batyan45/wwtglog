@@ -5,8 +5,10 @@ A simple command-line utility to log command output to a Telegram bot. Prefix an
 ## Features
 
 - **Real-time Logging:** Sends command output to Telegram periodically (default: 30s).
-- **Status Tracking:** First message shows status (🔄 Running, ✅ Finished, ❌ Error, 🤖 Bot Error).
+- **Status Tracking:** Sends status messages at the start (🔄 Running) and end (✅ Finished / ❌ Error) of the process.
 - **Smart Message Handling:** Fits output into Telegram's 4096 char limit, creates new messages when needed.
+- **Smart Progress Bar Handling:** Filters `\r` characters to avoid spamming Telegram with progress bars, keeping only the latest status.
+- **Terminal Emulation:** Uses PTY to capture output, preserving colors and formatting from the command.
 - **No Duplicate Output:** Careful buffering ensures output is never duplicated.
 - **Local + Remote:** Output is shown locally AND sent to Telegram.
 - **Config File or CLI:** Set token/chat_id in `~/.wwtglog` or pass via arguments.
@@ -87,9 +89,9 @@ Options:
 
 ## Telegram Messages
 
-### Status Message (First)
+### Initial Status Message
 
-Updates throughout execution:
+Sent at the start of execution:
 ```
 🔄 Running
 
